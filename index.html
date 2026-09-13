@@ -1004,6 +1004,53 @@ hello("Markdown");
 
     let renderTimer = null;
     let toastTimer = null;
+    const embeddedImages = new Map();
+
+    function createImageId() {
+      let id = "";
+
+      do {
+        if (globalThis.crypto?.getRandomValues) {
+          const random = new Uint32Array(2);
+          globalThis.crypto.getRandomValues(random);
+          id = Array.from(random, value => value.toString(36)).join("").slice(0, 12);
+        } else {
+          id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`.slice(0, 12);
+        }
+      } while (!id || embeddedImages.has(id));
+
+      return id;
+    }
+
+    function compactEmbeddedImages(markdown) {
+      return String(markdown || "").replace(
+        /!\[([^\]]*)\]\((data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml);base64,[a-z0-9+/=]+)\)/gi,
+        (_, alt, dataUrl) => {
+          const id = createImageId();
+          embeddedImages.set(id, dataUrl);
+          return `![${alt}](image:${id})`;
+        }
+      );
+    }
+
+    function expandEmbeddedImages(markdown) {
+      return String(markdown || "").replace(
+        /!\[([^\]]*)\]\(image:([a-z0-9_-]+)\)/gi,
+        (match, alt, id) => {
+          const dataUrl = embeddedImages.get(id);
+          return dataUrl ? `![${alt}](${dataUrl})` : match;
+        }
+      );
+    }
+
+    function setEditorMarkdown(markdown) {
+      embeddedImages.clear();
+      editor.value = compactEmbeddedImages(markdown);
+    }
+
+    function getCanonicalMarkdown() {
+      return expandEmbeddedImages(editor.value);
+    }
 
     function showToast(message) {
       toast.textContent = message;
@@ -1374,9 +1421,10 @@ hello("Markdown");
 
     function render() {
       const value = editor.value;
-      preview.innerHTML = parseMarkdown(value);
+      const canonicalValue = expandEmbeddedImages(value);
+      preview.innerHTML = parseMarkdown(canonicalValue);
       updateToc(value);
-      localStorage.setItem(STORAGE_KEY, value);
+      localStorage.setItem(STORAGE_KEY, canonicalValue);
       updateCounts(value);
       saveState.textContent = "自動保存済み";
       const now = new Date();
@@ -1728,7 +1776,7 @@ function handleIndentKey(event) {
     }
 
     function buildStandalonePreviewHtml() {
-      const rendered = parseMarkdown(editor.value);
+      const rendered = parseMarkdown(getCanonicalMarkdown());
       const headings = extractHeadings(editor.value);
       const tocHtml = renderTocHtml(headings, false);
       const css = document.querySelector("style").textContent;
@@ -1931,19 +1979,12 @@ document.addEventListener("click", function(event) {
       const files = Array.from(event.clipboardData?.files || [])
         .filter(file => file.type && file.type.startsWith("image/"));
 
-      const itemFiles = Array.from(event.clipboardData?.items || [])
+      if (files.length) return files;
+
+      return Array.from(event.clipboardData?.items || [])
         .filter(item => item.kind === "file" && item.type && item.type.startsWith("image/"))
         .map(item => item.getAsFile())
         .filter(Boolean);
-
-      const merged = [...files, ...itemFiles];
-      const seen = new Set();
-      return merged.filter(file => {
-        const key = `${file.name}_${file.type}_${file.size}_${file.lastModified}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
     }
 
     function formatBytes(bytes) {
@@ -1972,7 +2013,9 @@ document.addEventListener("click", function(event) {
         if (result.compressed) compressedCount++;
 
         const alt = normalizeImageName(file.name || `screenshot_${Date.now()}`);
-        parts.push(`![${alt}](${result.dataUrl})`);
+        const id = createImageId();
+        embeddedImages.set(id, result.dataUrl);
+        parts.push(`![${alt}](image:${id})`);
       }
 
       insertAtCursor(`\n${parts.join("\n\n")}\n`, "", "");
@@ -2501,7 +2544,7 @@ document.addEventListener("click", function(event) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         const filename = withExtension(getSaveBaseName(), "md");
-        downloadFile(filename, editor.value, "text/markdown;charset=utf-8");
+        downloadFile(filename, getCanonicalMarkdown(), "text/markdown;charset=utf-8");
         showToast(`${filename} を保存しました`);
       }
 
@@ -2552,7 +2595,7 @@ document.addEventListener("click", function(event) {
 
     document.getElementById("downloadMd").addEventListener("click", () => {
       const filename = withExtension(getSaveBaseName(), "md");
-      downloadFile(filename, editor.value, "text/markdown;charset=utf-8");
+      downloadFile(filename, getCanonicalMarkdown(), "text/markdown;charset=utf-8");
       showToast(`${filename} を保存しました`);
     });
 
@@ -2589,13 +2632,14 @@ document.addEventListener("click", function(event) {
     });
 
     document.getElementById("copyMarkdown").addEventListener("click", async () => {
-      await navigator.clipboard.writeText(editor.value);
+      await navigator.clipboard.writeText(getCanonicalMarkdown());
       showToast("Markdownをコピーしました");
     });
 
     document.getElementById("clearAll").addEventListener("click", () => {
       const ok = confirm("編集中の内容をクリアします。localStorageの自動保存も上書きされます。よろしいですか？");
       if (!ok) return;
+      embeddedImages.clear();
       editor.value = "";
       ensureCreatedAt(true);
       updateFilenameFromTitle();
@@ -2615,9 +2659,20 @@ document.addEventListener("click", function(event) {
 
     editor.addEventListener("paste", async (event) => {
       const files = getImageFilesFromClipboard(event);
-      if (!files.length) return;
+      if (files.length) {
+        event.preventDefault();
+        await insertImageFiles(files);
+        return;
+      }
+
+      const pastedText = event.clipboardData?.getData("text/plain") || "";
+      const compactText = compactEmbeddedImages(pastedText);
+      if (compactText === pastedText) return;
+
       event.preventDefault();
-      await insertImageFiles(files);
+      editor.setRangeText(compactText, editor.selectionStart, editor.selectionEnd, "end");
+      editor.focus();
+      scheduleRender();
     });
 
     editor.addEventListener("dragover", (event) => {
@@ -2635,7 +2690,7 @@ document.addEventListener("click", function(event) {
       const file = event.target.files && event.target.files[0];
       if (!file) return;
       const text = await file.text();
-      editor.value = text;
+      setEditorMarkdown(text);
       ensureCreatedAt(true);
       const base = sanitizeFilename(file.name.replace(/\.(md|markdown|txt)$/i, ""));
       const filenameInput = document.getElementById("filenameInput");
@@ -2663,7 +2718,7 @@ document.addEventListener("click", function(event) {
       }
     });
 
-    editor.value = localStorage.getItem(STORAGE_KEY) || initialMarkdown;
+    setEditorMarkdown(localStorage.getItem(STORAGE_KEY) || initialMarkdown);
     ensureCreatedAt(false);
 
     const autoFilename = document.getElementById("autoFilename");
